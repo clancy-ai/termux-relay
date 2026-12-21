@@ -16,7 +16,11 @@ The relay can only ever talk to the one reader address configured below.
 It reads nothing from the phone and serves no files.
 
 Config (environment variables, all optional):
-  READER_IP    reader's address on the local network (default 192.168.29.54)
+  READER_IP    reader's address on the local network. If unset, the relay
+               finds the reader automatically: it scans the phone's current
+               Wi-Fi subnet for a device answering GET /api/status, so it
+               works on any network without reconfiguring. Set READER_IP
+               only to override discovery.
   READER_PORT  reader's port (default 80)
   RELAY_PORT   port this relay listens on (default 8765)
   RELAY_TOKEN  shared token; if unset, one is generated on first run and
@@ -25,17 +29,21 @@ Config (environment variables, all optional):
 Run:  python relay.py        (Ctrl+C stops it)
 """
 
+import ipaddress
 import json
 import os
 import secrets
+import socket
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 BASE = os.path.dirname(os.path.abspath(__file__))
-READER_IP = os.environ.get("READER_IP", "192.168.29.54")
+READER_IP = os.environ.get("READER_IP", "").strip()  # empty = auto-discover
 READER_PORT = os.environ.get("READER_PORT", "80")
 RELAY_PORT = int(os.environ.get("RELAY_PORT", "8765"))
 TOKEN_FILE = os.path.join(BASE, "token.txt")
@@ -59,20 +67,129 @@ def load_token():
 TOKEN = load_token()
 
 
-def reader_base():
-    if READER_PORT == "80":
-        return "http://" + READER_IP
-    return "http://" + READER_IP + ":" + READER_PORT
-
-
 def stamp():
     return time.strftime("%H:%M:%S")
 
 
+# --- Reader auto-discovery -------------------------------------------------
+# The reader's IP changes with the Wi-Fi network, so instead of hardcoding
+# it, scan the phone's current local subnet(s) for the one device that
+# answers GET /api/status like a CrossInk reader. Result is cached and
+# re-discovered automatically if a request to it fails.
+
+_discovered_ip = None
+_discovery_lock = threading.Lock()
+
+
+def _local_ipv4s():
+    """This phone's own IPv4 addresses on local networks (no Tailscale)."""
+    found = set()
+    # UDP "connect" trick: reveals the source address for the default route
+    # without sending anything.
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        found.add(s.getsockname()[0])
+        s.close()
+    except OSError:
+        pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            found.add(info[4][0])
+    except OSError:
+        pass
+    keep = []
+    for ip in found:
+        addr = ipaddress.ip_address(ip)
+        # Private LAN ranges only; this excludes loopback and the
+        # 100.64.0.0/10 Tailscale range.
+        if addr.is_private and not addr.is_loopback and not addr.is_link_local:
+            keep.append(ip)
+    return keep
+
+
+def _probe(ip):
+    """Return ip if it answers /api/status like a CrossInk reader."""
+    url = "http://" + ip + ("" if READER_PORT == "80" else ":" + READER_PORT)
+    try:
+        req = urllib.request.Request(url + "/api/status", method="GET")
+        with urllib.request.urlopen(req, timeout=0.8) as resp:
+            if resp.status != 200:
+                return None
+            body = resp.read(65536)
+        data = json.loads(body.decode("utf-8", "replace"))
+        if isinstance(data, dict) and data:
+            return ip
+    except Exception:
+        return None
+    return None
+
+
+def discover_reader():
+    """Scan the current Wi-Fi subnet(s) for the reader. Returns IP or None."""
+    candidates = []
+    for own in _local_ipv4s():
+        net = ipaddress.ip_network(own + "/24", strict=False)
+        for host in net.hosts():
+            ip = str(host)
+            if ip != own:
+                candidates.append(ip)
+    if not candidates:
+        print(f"[{stamp()}] discovery: no local Wi-Fi subnet found")
+        return None
+    print(f"[{stamp()}] discovery: scanning {len(candidates)} addresses "
+          f"for the reader...")
+    with ThreadPoolExecutor(max_workers=64) as pool:
+        for ip in pool.map(_probe, candidates):
+            if ip:
+                print(f"[{stamp()}] discovery: reader found at {ip}")
+                return ip
+    print(f"[{stamp()}] discovery: no reader answered "
+          f"(is it in File Transfer mode on this Wi-Fi?)")
+    return None
+
+
+def reader_ip(force_rediscover=False):
+    global _discovered_ip
+    if READER_IP:
+        return READER_IP
+    with _discovery_lock:
+        if force_rediscover:
+            _discovered_ip = None
+        if _discovered_ip is None:
+            _discovered_ip = discover_reader()
+        return _discovered_ip
+
+
+def reader_base(ip):
+    if READER_PORT == "80":
+        return "http://" + ip
+    return "http://" + ip + ":" + READER_PORT
+
+
+def _with_reader(call):
+    """Run call(ip); on failure, re-discover once and retry."""
+    ip = reader_ip()
+    if ip is None:
+        raise RuntimeError("reader not found on this Wi-Fi network")
+    try:
+        return call(ip)
+    except Exception:
+        if READER_IP:
+            raise
+        print(f"[{stamp()}] reader at {ip} failed; re-discovering...")
+        ip = reader_ip(force_rediscover=True)
+        if ip is None:
+            raise RuntimeError("reader not found on this Wi-Fi network")
+        return call(ip)
+
+
 def call_reader_status():
-    req = urllib.request.Request(reader_base() + "/api/status", method="GET")
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        return resp.status, resp.read()
+    def call(ip):
+        req = urllib.request.Request(reader_base(ip) + "/api/status", method="GET")
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return resp.status, resp.read()
+    return _with_reader(call)
 
 
 def call_reader_upload(filename, data):
@@ -84,14 +201,17 @@ def call_reader_upload(filename, data):
     ).encode()
     tail = ("\r\n--" + boundary + "--\r\n").encode()
     body = head + data + tail
-    req = urllib.request.Request(
-        reader_base() + "/upload?path=/web",
-        data=body,
-        method="POST",
-        headers={"Content-Type": "multipart/form-data; boundary=" + boundary},
-    )
-    with urllib.request.urlopen(req, timeout=120) as resp:
-        return resp.status, resp.read()
+
+    def call(ip):
+        req = urllib.request.Request(
+            reader_base(ip) + "/upload?path=/web",
+            data=body,
+            method="POST",
+            headers={"Content-Type": "multipart/form-data; boundary=" + boundary},
+        )
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            return resp.status, resp.read()
+    return _with_reader(call)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -158,7 +278,10 @@ def main():
     server = ThreadingHTTPServer(("0.0.0.0", RELAY_PORT), Handler)
     print("=" * 56)
     print("CrossInk Relay is listening on port", RELAY_PORT)
-    print("Forwarding to reader at", reader_base())
+    if READER_IP:
+        print("Forwarding to reader at", reader_base(READER_IP), "(fixed)")
+    else:
+        print("Reader will be auto-discovered on the current Wi-Fi network")
     print()
     print("Your token (tell it to Muse once):")
     print("   ", TOKEN)
