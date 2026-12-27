@@ -81,9 +81,41 @@ _discovered_ip = None
 _discovery_lock = threading.Lock()
 
 
+def _interface_ipv4s():
+    """IPv4 address of every network interface, via SIOCGIFADDR ioctls.
+
+    This is what finds the hotspot subnet: when the phone is the access
+    point, that interface is not the default route, so route-based tricks
+    never see it.
+    """
+    addrs = set()
+    try:
+        import fcntl
+        import struct
+    except ImportError:
+        return addrs
+    try:
+        names = [name for _idx, name in socket.if_nameindex()]
+    except OSError:
+        return addrs
+    for name in names:
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                packed = fcntl.ioctl(
+                    s.fileno(), 0x8915,  # SIOCGIFADDR
+                    struct.pack("256s", name[:15].encode()))
+                addrs.add(socket.inet_ntoa(packed[20:24]))
+            finally:
+                s.close()
+        except OSError:
+            continue
+    return addrs
+
+
 def _local_ipv4s():
     """This phone's own IPv4 addresses on local networks (no Tailscale)."""
-    found = set()
+    found = set(_interface_ipv4s())
     # UDP "connect" trick: reveals the source address for the default route
     # without sending anything.
     try:
