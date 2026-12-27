@@ -181,6 +181,11 @@ def _mdns_ip():
         return None
 
 
+# Reader IP on the user's phone hotspot, provided by him 2026-12-27.
+# Android hides the hotspot subnet from discovery, so when nothing else
+# finds the reader, default to this address.
+_PROVIDED_HOTSPOT_IP = "10.145.17.248"
+
 # Standard hotspot/tethering subnets, scanned only if nothing else works.
 _FALLBACK_SUBNETS = [
     "192.168.43.0/24",   # Android hotspot (classic)
@@ -223,6 +228,12 @@ def discover_reader():
                 print(f"[{stamp()}] discovery: reader found at {ip}")
                 return ip
     print(f"[{stamp()}] discovery: own subnets empty; "
+          f"defaulting to provided hotspot IP {_PROVIDED_HOTSPOT_IP}")
+    if _probe(_PROVIDED_HOTSPOT_IP):
+        print(f"[{stamp()}] discovery: reader found at "
+              f"{_PROVIDED_HOTSPOT_IP} (provided hotspot default)")
+        return _PROVIDED_HOTSPOT_IP
+    print(f"[{stamp()}] discovery: provided IP did not answer; "
           f"trying hotspot ranges {_FALLBACK_SUBNETS}")
     fallback = []
     for cidr in _FALLBACK_SUBNETS:
@@ -238,16 +249,57 @@ def discover_reader():
     return None
 
 
+_manual_ip = None
+_LAST_IP_FILE = os.path.join(BASE, "last_reader_ip.txt")
+
+
+def set_manual_ip(ip):
+    """Accept a reader IP told to Muse by the user (hotspot case, where
+    Android hides the subnet from discovery). Private IPv4 only."""
+    global _manual_ip, _discovered_ip
+    addr = ipaddress.ip_address(ip)
+    if addr.version != 4 or not addr.is_private:
+        raise ValueError("reader IP must be a private IPv4 address")
+    _manual_ip = ip
+    _discovered_ip = ip
+    try:
+        with open(_LAST_IP_FILE, "w") as fh:
+            fh.write(ip + "\n")
+    except OSError:
+        pass
+    print(f"[{stamp()}] reader IP set manually: {ip}")
+    return ip
+
+
+def _last_known_ip():
+    try:
+        with open(_LAST_IP_FILE) as fh:
+            ip = fh.read().strip()
+        ipaddress.ip_address(ip)
+        return ip
+    except (OSError, ValueError):
+        return None
+
+
 def reader_ip(force_rediscover=False):
     global _discovered_ip
     if READER_IP:
         print(f"[{stamp()}] reader IP finalised: {READER_IP} (from READER_IP)")
         return READER_IP
+    if _manual_ip and not force_rediscover:
+        print(f"[{stamp()}] reader IP finalised: {_manual_ip} (manual)")
+        return _manual_ip
     with _discovery_lock:
         if force_rediscover:
             _discovered_ip = None
         if _discovered_ip is None:
-            _discovered_ip = discover_reader()
+            last = _last_known_ip()
+            if last and _probe(last):
+                print(f"[{stamp()}] discovery: reader found at {last} "
+                      f"(last known)")
+                _discovered_ip = last
+            else:
+                _discovered_ip = discover_reader()
         print(f"[{stamp()}] reader IP finalised: "
               f"{_discovered_ip or 'NOT FOUND'}")
         return _discovered_ip
@@ -348,6 +400,14 @@ class Handler(BaseHTTPRequestHandler):
         if not self._authorized():
             print(f"[{stamp()}] rejected request without valid token: POST {self.path}")
             return self._reply(401, {"error": "unauthorized"})
+        if self.path == "/set-reader-ip":
+            length = int(self.headers.get("Content-Length", "0"))
+            try:
+                payload = json.loads(self.rfile.read(length) or b"{}")
+                ip = set_manual_ip(str(payload.get("ip", "")).strip())
+            except Exception as e:
+                return self._reply(400, {"error": str(e)})
+            return self._reply(200, {"ok": True, "reader_ip": ip})
         if self.path != "/upload-epub":
             print(f"[{stamp()}] unknown route: POST {self.path}")
             return self._reply(404, {"error": "no such route"})
