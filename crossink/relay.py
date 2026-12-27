@@ -160,12 +160,17 @@ def _probe(ip):
 def discover_reader():
     """Scan the current Wi-Fi subnet(s) for the reader. Returns IP or None."""
     candidates = []
-    for own in _local_ipv4s():
+    own_ips = _local_ipv4s()
+    subnets = []
+    for own in own_ips:
         net = ipaddress.ip_network(own + "/24", strict=False)
+        subnets.append(str(net))
         for host in net.hosts():
             ip = str(host)
             if ip != own:
                 candidates.append(ip)
+    print(f"[{stamp()}] discovery: phone IPs {own_ips or 'none'}, "
+          f"scanning subnets {subnets or 'none'}")
     if not candidates:
         print(f"[{stamp()}] discovery: no local Wi-Fi subnet found")
         return None
@@ -184,12 +189,15 @@ def discover_reader():
 def reader_ip(force_rediscover=False):
     global _discovered_ip
     if READER_IP:
+        print(f"[{stamp()}] reader IP finalised: {READER_IP} (from READER_IP)")
         return READER_IP
     with _discovery_lock:
         if force_rediscover:
             _discovered_ip = None
         if _discovered_ip is None:
             _discovered_ip = discover_reader()
+        print(f"[{stamp()}] reader IP finalised: "
+              f"{_discovered_ip or 'NOT FOUND'}")
         return _discovered_ip
 
 
@@ -204,6 +212,7 @@ def _with_reader(call):
     ip = reader_ip()
     if ip is None:
         raise RuntimeError("reader not found on this Wi-Fi network")
+    print(f"[{stamp()}] hitting reader at {reader_base(ip)}")
     try:
         return call(ip)
     except Exception:
@@ -213,6 +222,7 @@ def _with_reader(call):
         ip = reader_ip(force_rediscover=True)
         if ip is None:
             raise RuntimeError("reader not found on this Wi-Fi network")
+        print(f"[{stamp()}] hitting reader at {reader_base(ip)} (retry)")
         return call(ip)
 
 
