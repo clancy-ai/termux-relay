@@ -157,8 +157,52 @@ def _probe(ip):
     return None
 
 
+def _arp_ips():
+    """IPs in the kernel ARP table — hotspot clients show up here even
+    though Android hides the hotspot interface from apps."""
+    ips = []
+    try:
+        with open("/proc/net/arp") as fh:
+            lines = fh.read().splitlines()[1:]
+        for line in lines:
+            parts = line.split()
+            if len(parts) >= 4 and parts[3] != "00:00:00:00:00:00":
+                ips.append(parts[0])
+    except OSError:
+        pass
+    return ips
+
+
+def _mdns_ip():
+    """Resolve the reader's mDNS name, if the resolver supports it."""
+    try:
+        return socket.gethostbyname("crosspoint.local")
+    except OSError:
+        return None
+
+
+# Standard hotspot/tethering subnets, scanned only if nothing else works.
+_FALLBACK_SUBNETS = [
+    "192.168.43.0/24",   # Android hotspot (classic)
+    "192.168.137.0/24",  # Windows / some Android
+    "172.20.10.0/24",    # iPhone hotspot
+    "192.168.49.0/24",   # Wi-Fi Direct
+]
+
+
 def discover_reader():
-    """Scan the current Wi-Fi subnet(s) for the reader. Returns IP or None."""
+    """Find the reader: mDNS name, ARP table, own subnets, hotspot ranges."""
+    mdns = _mdns_ip()
+    print(f"[{stamp()}] discovery: crosspoint.local -> {mdns or 'unresolved'}")
+    if mdns and _probe(mdns):
+        print(f"[{stamp()}] discovery: reader found at {mdns} (mDNS)")
+        return mdns
+    arp = _arp_ips()
+    print(f"[{stamp()}] discovery: ARP table {arp or 'empty'}")
+    for ip in arp:
+        if _probe(ip):
+            print(f"[{stamp()}] discovery: reader found at {ip} (ARP)")
+            return ip
     candidates = []
     own_ips = _local_ipv4s()
     subnets = []
@@ -171,15 +215,23 @@ def discover_reader():
                 candidates.append(ip)
     print(f"[{stamp()}] discovery: phone IPs {own_ips or 'none'}, "
           f"scanning subnets {subnets or 'none'}")
-    if not candidates:
-        print(f"[{stamp()}] discovery: no local Wi-Fi subnet found")
-        return None
     print(f"[{stamp()}] discovery: scanning {len(candidates)} addresses "
           f"for the reader...")
     with ThreadPoolExecutor(max_workers=64) as pool:
         for ip in pool.map(_probe, candidates):
             if ip:
                 print(f"[{stamp()}] discovery: reader found at {ip}")
+                return ip
+    print(f"[{stamp()}] discovery: own subnets empty; "
+          f"trying hotspot ranges {_FALLBACK_SUBNETS}")
+    fallback = []
+    for cidr in _FALLBACK_SUBNETS:
+        fallback.extend(str(h) for h in ipaddress.ip_network(cidr).hosts())
+    with ThreadPoolExecutor(max_workers=64) as pool:
+        for ip in pool.map(_probe, fallback):
+            if ip:
+                print(f"[{stamp()}] discovery: reader found at {ip} "
+                      f"(hotspot range)")
                 return ip
     print(f"[{stamp()}] discovery: no reader answered "
           f"(is it in File Transfer mode on this Wi-Fi?)")
